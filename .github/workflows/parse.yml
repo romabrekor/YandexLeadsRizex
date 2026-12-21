@@ -1,47 +1,7 @@
-
-name: Поиск лидов в Яндекс Картах
-on:
-  workflow_dispatch:
-    inputs:
-      city:
-        description: Город
-        required: true
-        default: Москва
-      query:
-        description: Ниша
-        required: true
-        default: сантехники
-      limit:
-        description: Лимит карточек
-        required: true
-        default: "30"
-jobs:
-  parse:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Установить зависимости
         run: |
-          python -m pip install --upgrade pip
-          pip install requests playwright
-          playwright install --with-deps chromium
-      - name: Запустить парсер
-        env:
-          CITY: ${{ inputs.city }}
-          QUERY: ${{ inputs.query }}
-          LIMIT: ${{ inputs.limit }}
-          BOT_INGEST_URL: ${{ secrets.BOT_INGEST_URL }}
-          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
-        run: python parse_yandex.py
-      - name: Сохранить CSV
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: yandex-leads-${{ github.run_number }}
-          path: leads.csv
-          if-no-files-found: warn
-          retention-days: 14
+          echo "=== COMMIT ==="
+          git log -1 --oneline
+          echo "=== DEBUG MARKER CHECK ==="
+          grep -n "DEBUG START" parse_yandex.py || echo "DEBUG MARKER NOT FOUND"
+          echo "=== START PARSER ==="
+          python -u parse_yandex.py
