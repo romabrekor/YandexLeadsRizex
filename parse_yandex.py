@@ -2,16 +2,15 @@ import argparse
 import csv
 import os
 import re
-import sys
 import time
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from playwright.sync_api import sync_playwright
 
 
 PHONE = re.compile(
-    r"(?:\+7|8)[\s(.-]*\d{3}[\s).-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}"
+    r"(?<!\d)(?:\+?7|8)[\s().-]*(?:\d[\s().-]*){10}(?!\d)"
 )
 
 SOCIAL = (
@@ -25,63 +24,104 @@ SOCIAL = (
     "facebook.com",
 )
 
+ORG_URL = re.compile(
+    r"^/maps/org/[^/]+/\d+/?$"
+)
+
+FIELDS = [
+    "name",
+    "phone",
+    "address",
+    "rating",
+    "reviews",
+    "card_url",
+    "city",
+    "niche",
+    "website",
+    "description",
+    "status",
+]
+
+
 def log(message):
     print(message, flush=True)
 
 
-def phone_norm(s):
-    d = re.sub(r"\D", "", s or "")
+def phone_norm(value):
+    digits = re.sub(r"\D", "", value or "")
 
-    if len(d) == 11 and d[0] == "8":
-        d = "7" + d[1:]
-    elif len(d) == 10:
-        d = "7" + d
+    if len(digits) == 11 and digits[0] == "8":
+        digits = "7" + digits[1:]
 
-    return "+" + d if len(d) == 11 and d[0] == "7" else ""
+    if len(digits) == 10:
+        digits = "7" + digits
+
+    if len(digits) == 11 and digits[0] == "7":
+        return "+" + digits
+
+    return ""
 
 
-def real_site(u):
-    return bool(u) and not any(x in u.lower() for x in SOCIAL)
+def real_site(url):
+    if not url:
+        return False
+
+    host = urlparse(url).netloc.lower()
+    host = host.split(":")[0]
+
+    if not host:
+        return False
+
+    if any(x in host for x in SOCIAL):
+        return False
+
+    if "yandex." in host:
+        return False
+
+    return True
+
+
+def canonical_org_url(href):
+    if not href:
+        return ""
+
+    full = urljoin("https://yandex.ru", href)
+    parsed = urlparse(full)
+
+    if not ORG_URL.fullmatch(parsed.path):
+        return ""
+
+    return "https://yandex.ru" + parsed.path
 
 
 def get_cards(page, limit):
     out = {}
 
-    links = page.locator('a[href*="/org/"]')
+    links = page.locator('a[href*="/maps/org/"]')
     count = links.count()
 
-    log(f"DEBUG: найдено ссылок с /org/: {count}")
+    log(f"Ссылок /maps/org/: {count}")
 
-    # Показываем первые 40 ссылок, чтобы понять,
-    # что именно Яндекс отдаёт нашему селектору.
-    for i in range(min(count, 40)):
+    for i in range(count):
         try:
             a = links.nth(i)
 
-            href = a.get_attribute("href") or ""
-            text = (a.inner_text(timeout=1500) or "").strip()
+            href = canonical_org_url(
+                a.get_attribute("href") or ""
+            )
 
-            log(f"DEBUG LINK {i + 1}")
-            log(f"  TEXT: {text[:250]}")
-            log(f"  HREF: {href[:500]}")
-
-        except Exception as e:
-            log(f"DEBUG LINK ERROR: {e}")
-
-    for i in range(min(count, limit * 6)):
-        try:
-            a = links.nth(i)
-
-            href = a.get_attribute("href") or ""
-            name = (
-                a.inner_text(timeout=1000) or ""
-            ).strip().split("\n")[0]
-
-            if not href or not name:
+            if not href or href in out:
                 continue
 
-            if href.startswith("/"):
-                href = urljoin("https://yandex.ru", href)
+            name = (
+                a.inner_text(timeout=1500) or ""
+            ).strip().split("\n")[0].strip()
+
+            if not name:
+                name = a.get_attribute("aria-label") or ""
+
+            if not name:
+                continue
 
             snippet = a.evaluate("""
                 e => {
@@ -103,23 +143,23 @@ def get_cards(page, limit):
                 }
             """)
 
-            out[href.split("?")[0]] = {
+            out[href] = {
                 "name": name[:180],
                 "card_url": href,
                 "description": snippet[:1200],
             }
 
-        except Exception as e:
-            log(f"DEBUG CARD ERROR: {e}")
+            if len(out) >= limit:
+                break
 
-        if len(out) >= limit:
-            break
+        except Exception as e:
+            log(f"Ошибка сбора карточки: {e}")
 
     return list(out.values())
 
 
-def detail(browser, item, city, niche):
-    p = browser.new_page()
+def detail(context, item, city, niche):
+    p = context.new_page()
 
     x = {
         "name": item["name"],
@@ -132,6 +172,7 @@ def detail(browser, item, city, niche):
         "city": city,
         "niche": niche,
         "description": item["description"],
+        "status": "",
     }
 
     try:
@@ -141,16 +182,39 @@ def detail(browser, item, city, niche):
             timeout=30000,
         )
 
-        p.wait_for_timeout(1600)
+        p.wait_for_timeout(1800)
 
-        body = p.locator("body").inner_text(timeout=6000)
+        body = p.locator("body").inner_text(timeout=7000)
 
-        m = PHONE.search(body)
+        # Телефон из текста страницы
+        for match in PHONE.finditer(body):
+            phone = phone_norm(match.group())
 
-        if m:
-            x["phone"] = phone_norm(m.group())
+            if phone:
+                x["phone"] = phone
+                break
 
-        lines = [z.strip() for z in body.splitlines() if z.strip()]
+        # Телефон из tel-ссылок
+        if not x["phone"]:
+            tel_links = p.locator('a[href^="tel:"]')
+
+            for i in range(min(tel_links.count(), 20)):
+                try:
+                    href = tel_links.nth(i).get_attribute("href") or ""
+                    phone = phone_norm(href)
+
+                    if phone:
+                        x["phone"] = phone
+                        break
+
+                except Exception:
+                    pass
+
+        lines = [
+            z.strip()
+            for z in body.splitlines()
+            if z.strip()
+        ]
 
         for z in lines:
             if (
@@ -163,45 +227,57 @@ def detail(browser, item, city, niche):
                         "переулок",
                         "шоссе",
                         "площадь",
+                        "набережная",
+                        "бульвар",
                     )
                 )
                 and len(z) < 200
             ):
                 x["address"] = z
 
-            if not x["rating"] and re.fullmatch(r"[0-5],[0-9]", z):
-                x["rating"] = z
+            if (
+                not x["rating"]
+                and re.fullmatch(r"[0-5][,.][0-9]", z)
+            ):
+                x["rating"] = z.replace(",", ".")
 
-            if not x["reviews"] and re.search(
-                r"\d+\s+(отзыв|оцен)",
-                z.lower(),
+            if (
+                not x["reviews"]
+                and re.search(r"\d+\s+(отзыв|оцен)", z.lower())
             ):
                 x["reviews"] = z
 
-        a = p.locator('a[href^="http"]')
+        # Поиск внешнего сайта
+        links = p.locator('a[href^="http"]')
 
-        for j in range(min(a.count(), 100)):
+        for i in range(min(links.count(), 150)):
             try:
-                u = a.nth(j).get_attribute("href") or ""
+                url = links.nth(i).get_attribute("href") or ""
 
-                if (
-                    u
-                    and "yandex." not in u
-                    and real_site(u)
-                ):
-                    x["website"] = u
+                if real_site(url):
+                    x["website"] = url
                     break
 
             except Exception:
                 pass
 
-        log(f"DEBUG DETAIL: {x['name']}")
-        log(f"  PHONE: {x['phone'] or 'НЕ НАЙДЕН'}")
-        log(f"  ADDRESS: {x['address'] or 'НЕ НАЙДЕН'}")
-        log(f"  WEBSITE: {x['website'] or 'НЕ НАЙДЕН'}")
+        if not x["phone"]:
+            x["status"] = "Нет телефона"
+        elif x["website"]:
+            x["status"] = "Есть сайт"
+        else:
+            x["status"] = "Подходит"
+
+        log(
+            f"ДЕТАЛИ: {x['name']} | "
+            f"Телефон: {x['phone'] or 'НЕТ'} | "
+            f"Сайт: {x['website'] or 'НЕТ'} | "
+            f"Статус: {x['status']}"
+        )
 
     except Exception as e:
-        log(f"Карточка {item['name']}: {e}")
+        x["status"] = "Ошибка карточки"
+        log(f"Ошибка {item['name']}: {e}")
 
     finally:
         p.close()
@@ -209,44 +285,64 @@ def detail(browser, item, city, niche):
     return x
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def save_csv(filename, rows):
+    with open(
+        filename,
+        "w",
+        newline="",
+        encoding="utf-8-sig",
+    ) as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=FIELDS,
+            extrasaction="ignore",
+        )
 
-    ap.add_argument(
+        writer.writeheader()
+        writer.writerows(rows)
+
+    log(f"Сохранён {filename}: {len(rows)} строк")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
         "--city",
         default=os.getenv("CITY", "Москва"),
     )
 
-    ap.add_argument(
+    parser.add_argument(
         "--query",
-        default=os.getenv("QUERY", "стоматология"),
+        default=os.getenv("QUERY", "сантехника"),
     )
 
-    ap.add_argument(
+    parser.add_argument(
         "--limit",
         type=int,
         default=int(os.getenv("LIMIT", "30")),
     )
 
-    a = ap.parse_args()
+    args = parser.parse_args()
 
-    limit = max(1, min(a.limit, 100))
+    limit = max(1, min(args.limit, 100))
 
-    rows = []
+    cards = []
+    all_rows = []
     captcha = False
 
-    log("=== DEBUG START ===")
-    log(f"Город: {a.city}")
-    log(f"Ниша: {a.query}")
+    log("=== НАЧАЛО ПАРСИНГА ===")
+    log(f"Город: {args.city}")
+    log(f"Ниша: {args.query}")
     log(f"Лимит: {limit}")
 
     with sync_playwright() as pw:
-        b = pw.chromium.launch(
+        browser = pw.chromium.launch(
             headless=True,
             args=["--no-sandbox"],
         )
 
-        ctx = b.new_context(
+        context = browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Linux; Android 13; Mobile) "
                 "AppleWebKit/537.36 Chrome/120.0.0.0 "
@@ -256,30 +352,33 @@ def main():
             locale="ru-RU",
         )
 
-        p = ctx.new_page()
+        page = context.new_page()
 
         try:
             url = (
                 "https://yandex.ru/maps/?text="
-                + quote(a.query + " " + a.city)
+                + quote(args.query + " " + args.city)
             )
 
             log("Открываю Яндекс Карты...")
 
-            p.goto(
+            page.goto(
                 url,
                 wait_until="domcontentloaded",
                 timeout=45000,
             )
 
-            p.wait_for_timeout(4500)
+            page.wait_for_timeout(4500)
 
-            log(f"DEBUG PAGE URL: {p.url}")
-            log(f"DEBUG PAGE TITLE: {p.title()}")
+            log(f"URL: {page.url}")
+            log(f"Заголовок: {page.title()}")
 
-            for attempt in range(8):
+            previous_count = 0
+            unchanged = 0
+
+            for attempt in range(12):
                 body = (
-                    p.locator("body").inner_text(timeout=5000)
+                    page.locator("body").inner_text(timeout=5000)
                     or ""
                 ).lower()
 
@@ -288,117 +387,105 @@ def main():
                     or ("робот" in body and "провер" in body)
                 ):
                     captcha = True
-                    log("ОБНАРУЖЕНА ВОЗМОЖНАЯ CAPTCHA")
+                    log("ОБНАРУЖЕНА CAPTCHA")
                     break
 
-                found = len(get_cards(p, limit))
+                cards = get_cards(page, limit)
+
+                count = len(cards)
 
                 log(
-                    f"Прокрутка {attempt + 1}/8. "
-                    f"Уникальных карточек: {found}"
+                    f"Прокрутка {attempt + 1}/12: "
+                    f"{count}/{limit}"
                 )
 
-                if found >= limit:
+                if count >= limit:
                     break
 
-                p.mouse.wheel(0, 1300)
-                p.wait_for_timeout(2200)
+                if count == previous_count:
+                    unchanged += 1
+                else:
+                    unchanged = 0
 
-            cards = get_cards(p, limit)
+                if unchanged >= 3:
+                    log("Новые карточки больше не появляются")
+                    break
 
-            log(f"=== КАРТОЧЕК НАЙДЕНО: {len(cards)} ===")
+                previous_count = count
+
+                page.mouse.wheel(0, 1300)
+                page.wait_for_timeout(2000)
+
+            cards = get_cards(page, limit)
+
+            log(f"=== НАЙДЕНО КАРТОЧЕК: {len(cards)} ===")
 
             for i, item in enumerate(cards, 1):
-                log(f"DEBUG CARD {i}: {item['name']}")
-                log(f"URL: {item['card_url']}")
-                log(f"TEXT: {item['description'][:300]}")
+                log(f"Проверка {i}/{len(cards)}: {item['name']}")
 
-            for n, item in enumerate(cards, 1):
-                log(
-                    f"Проверка {n}/{len(cards)}: "
-                    f"{item['name']}"
+                result = detail(
+                    context,
+                    item,
+                    args.city,
+                    args.query,
                 )
 
-                x = detail(ctx, item, a.city, a.query)
-
-                if x["phone"] and not real_site(x["website"]):
-                    rows.append(x)
+                all_rows.append(result)
 
                 time.sleep(0.5)
 
         finally:
-            ctx.close()
-            b.close()
+            context.close()
+            browser.close()
 
-    unique = {r["phone"]: r for r in rows}
-    rows = list(unique.values())
+    # Удаляем дубликаты по телефону.
+    unique = {}
+    for row in all_rows:
+        key = row["phone"] or row["card_url"]
+        unique[key] = row
 
-    with open(
-        "leads.csv",
-        "w",
-        newline="",
-        encoding="utf-8-sig",
-    ) as f:
-        w = csv.writer(f)
+    all_rows = list(unique.values())
 
-        w.writerow([
-            "Название",
-            "Телефон",
-            "Адрес",
-            "Рейтинг",
-            "Отзывы",
-            "Ссылка на карточку",
-            "Город",
-            "Ниша",
-            "Сайт",
-            "Описание",
-        ])
+    # Все найденные организации, включая неподходящие.
+    save_csv("leads_all.csv", all_rows)
 
-        for x in rows:
-            w.writerow([
-                x[k]
-                for k in (
-                    "name",
-                    "phone",
-                    "address",
-                    "rating",
-                    "reviews",
-                    "card_url",
-                    "city",
-                    "niche",
-                    "website",
-                    "description",
-                )
-            ])
+    # Только компании с телефоном и без сайта.
+    qualified = [
+        row
+        for row in all_rows
+        if row["phone"] and not row["website"]
+    ]
+
+    save_csv("leads.csv", qualified)
 
     log("=== ИТОГ ===")
     log(f"Найдено карточек: {len(cards)}")
-    log(f"Подходящих компаний: {len(rows)}")
+    log(f"Обработано организаций: {len(all_rows)}")
+    log(f"С телефонами: {sum(bool(x['phone']) for x in all_rows)}")
+    log(f"С сайтами: {sum(bool(x['website']) for x in all_rows)}")
+    log(f"Подходящих лидов: {len(qualified)}")
 
     if captcha:
-        log("ВНИМАНИЕ: возможно, Яндекс показал CAPTCHA.")
+        log("ВНИМАНИЕ: Яндекс показал CAPTCHA")
 
     endpoint = os.getenv("BOT_INGEST_URL", "").rstrip("/")
     secret = os.getenv("INGEST_SECRET", "")
 
-    if endpoint and secret and rows:
-        r = requests.post(
+    if endpoint and secret and qualified:
+        response = requests.post(
             endpoint + "/ingest",
             headers={"X-Ingest-Secret": secret},
-            json={"leads": rows},
+            json={"leads": qualified},
             timeout=90,
         )
 
-        r.raise_for_status()
-        log(f"Ответ бота: {r.json()}")
+        response.raise_for_status()
+        log(f"Ответ бота: {response.json()}")
 
     elif not endpoint or not secret:
-        log(
-            "Нет BOT_INGEST_URL/INGEST_SECRET: "
-            "CSV сохранён, но в бота не отправлен."
-        )
+        log("Нет настроек BOT_INGEST_URL/INGEST_SECRET")
 
-    log("=== DEBUG END ===")
+    log("=== ПАРСИНГ ЗАВЕРШЁН ===")
 
 
 if __name__ == "__main__":
