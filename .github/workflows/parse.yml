@@ -13,9 +13,9 @@ on:
         required: true
         default: сантехники
       limit:
-        description: Лимит карточек
+        description: Цель подходящих лидов без сайта
         required: true
-        default: "30"
+        default: "50"
 
 jobs:
   parse:
@@ -56,6 +56,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: yandex-leads-${{ github.run_number }}
-          path: leads.csv
+          path: |
+            leads.csv
+            leads_all.csv
           if-no-files-found: warn
           retention-days: 14
