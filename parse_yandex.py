@@ -1,3 +1,4 @@
+
 import argparse
 import csv
 import os
@@ -24,9 +25,7 @@ SOCIAL = (
     "facebook.com",
 )
 
-ORG_URL = re.compile(
-    r"^/maps/org/[^/]+/\d+/?$"
-)
+ORG_URL = re.compile(r"^/maps/org/[^/]+/\d+/?$")
 
 FIELDS = [
     "name",
@@ -66,8 +65,8 @@ def real_site(url):
     if not url:
         return False
 
-    host = urlparse(url).netloc.lower()
-    host = host.split(":")[0]
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().split(":")[0]
 
     if not host:
         return False
@@ -76,6 +75,9 @@ def real_site(url):
         return False
 
     if "yandex." in host:
+        return False
+
+    if host.startswith("localhost"):
         return False
 
     return True
@@ -94,13 +96,15 @@ def canonical_org_url(href):
     return "https://yandex.ru" + parsed.path
 
 
-def get_cards(page, limit):
+def get_cards(page):
     out = {}
 
     links = page.locator('a[href*="/maps/org/"]')
-    count = links.count()
 
-    log(f"Ссылок /maps/org/: {count}")
+    try:
+        count = links.count()
+    except Exception:
+        return []
 
     for i in range(count):
         try:
@@ -149,13 +153,107 @@ def get_cards(page, limit):
                 "description": snippet[:1200],
             }
 
-            if len(out) >= limit:
-                break
-
         except Exception as e:
             log(f"Ошибка сбора карточки: {e}")
 
     return list(out.values())
+
+
+def scroll_results(page):
+    try:
+        result = page.evaluate("""
+            () => {
+                const links = [
+                    ...document.querySelectorAll(
+                        'a[href*="/maps/org/"]'
+                    )
+                ];
+
+                let target = null;
+
+                if (links.length) {
+                    let node = links[0].parentElement;
+
+                    while (node && node !== document.body) {
+                        const style = getComputedStyle(node);
+
+                        const scrollable =
+                            /(auto|scroll)/.test(
+                                style.overflowY
+                            ) &&
+                            node.scrollHeight >
+                            node.clientHeight + 100;
+
+                        if (scrollable) {
+                            target = node;
+                            break;
+                        }
+
+                        node = node.parentElement;
+                    }
+                }
+
+                if (!target) {
+                    const elements = [
+                        ...document.querySelectorAll('*')
+                    ];
+
+                    const candidates = elements.filter(el => {
+                        const style = getComputedStyle(el);
+
+                        return (
+                            el.scrollHeight >
+                            el.clientHeight + 150 &&
+                            el.clientHeight > 150 &&
+                            /(auto|scroll)/.test(
+                                style.overflowY
+                            )
+                        );
+                    });
+
+                    candidates.sort(
+                        (a, b) =>
+                            b.clientHeight - a.clientHeight
+                    );
+
+                    target = candidates[0] || null;
+                }
+
+                if (target) {
+                    const before = target.scrollTop;
+
+                    target.scrollTop += Math.max(
+                        700,
+                        Math.floor(target.clientHeight * 0.8)
+                    );
+
+                    return {
+                        type: "container",
+                        before,
+                        after: target.scrollTop,
+                        height: target.scrollHeight
+                    };
+                }
+
+                const before = window.scrollY;
+
+                window.scrollBy(0, 1000);
+
+                return {
+                    type: "window",
+                    before,
+                    after: window.scrollY,
+                    height: document.body.scrollHeight
+                };
+            }
+        """)
+
+        return result
+
+    except Exception as e:
+        log(f"Ошибка прокрутки: {e}")
+        page.mouse.wheel(0, 1200)
+        return None
 
 
 def detail(context, item, city, niche):
@@ -200,7 +298,10 @@ def detail(context, item, city, niche):
 
             for i in range(min(tel_links.count(), 20)):
                 try:
-                    href = tel_links.nth(i).get_attribute("href") or ""
+                    href = (
+                        tel_links.nth(i).get_attribute("href") or ""
+                    )
+
                     phone = phone_norm(href)
 
                     if phone:
@@ -210,6 +311,7 @@ def detail(context, item, city, niche):
                 except Exception:
                     pass
 
+        # Адрес, рейтинг и отзывы
         lines = [
             z.strip()
             for z in body.splitlines()
@@ -243,7 +345,10 @@ def detail(context, item, city, niche):
 
             if (
                 not x["reviews"]
-                and re.search(r"\d+\s+(отзыв|оцен)", z.lower())
+                and re.search(
+                    r"\d+\s+(отзыв|оцен)",
+                    z.lower()
+                )
             ):
                 x["reviews"] = z
 
@@ -252,7 +357,9 @@ def detail(context, item, city, niche):
 
         for i in range(min(links.count(), 150)):
             try:
-                url = links.nth(i).get_attribute("href") or ""
+                url = (
+                    links.nth(i).get_attribute("href") or ""
+                )
 
                 if real_site(url):
                     x["website"] = url
@@ -263,8 +370,10 @@ def detail(context, item, city, niche):
 
         if not x["phone"]:
             x["status"] = "Нет телефона"
+
         elif x["website"]:
             x["status"] = "Есть сайт"
+
         else:
             x["status"] = "Подходит"
 
@@ -320,21 +429,29 @@ def main():
     parser.add_argument(
         "--limit",
         type=int,
-        default=int(os.getenv("LIMIT", "30")),
+        default=int(os.getenv("LIMIT", "50")),
     )
 
     args = parser.parse_args()
 
-    limit = max(1, min(args.limit, 100))
+    target = max(1, min(args.limit, 200))
 
-    cards = []
     all_rows = []
+    qualified = []
+
+    seen_urls = set()
+    seen_phones = set()
+
     captcha = False
+    unchanged = 0
+
+    max_scrolls = 100
+    max_unchanged = 8
 
     log("=== НАЧАЛО ПАРСИНГА ===")
     log(f"Город: {args.city}")
     log(f"Ниша: {args.query}")
-    log(f"Лимит: {limit}")
+    log(f"Цель: {target} организаций без сайта")
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -373,113 +490,172 @@ def main():
             log(f"URL: {page.url}")
             log(f"Заголовок: {page.title()}")
 
-            previous_count = 0
-            unchanged = 0
+            for attempt in range(max_scrolls):
 
-            for attempt in range(12):
+                if len(qualified) >= target:
+                    log("Цель достигнута!")
+                    break
+
                 body = (
                     page.locator("body").inner_text(timeout=5000)
                     or ""
                 ).lower()
 
                 if (
-                    "подтвердите, что запросы отправляли вы" in body
+                    "подтвердите, что запросы отправляли вы"
+                    in body
                     or ("робот" in body and "провер" in body)
                 ):
                     captcha = True
                     log("ОБНАРУЖЕНА CAPTCHA")
                     break
 
-                cards = get_cards(page, limit)
+                cards = get_cards(page)
 
-                count = len(cards)
+                new_cards = [
+                    item
+                    for item in cards
+                    if item["card_url"] not in seen_urls
+                ]
 
                 log(
-                    f"Прокрутка {attempt + 1}/12: "
-                    f"{count}/{limit}"
+                    f"Прокрутка {attempt + 1}/{max_scrolls}: "
+                    f"новых карточек: {len(new_cards)}, "
+                    f"лидов: {len(qualified)}/{target}"
                 )
 
-                if count >= limit:
-                    break
-
-                if count == previous_count:
-                    unchanged += 1
-                else:
+                if new_cards:
                     unchanged = 0
 
-                if unchanged >= 3:
-                    log("Новые карточки больше не появляются")
+                    for item in new_cards:
+
+                        if len(qualified) >= target:
+                            break
+
+                        seen_urls.add(item["card_url"])
+
+                        result = detail(
+                            context,
+                            item,
+                            args.city,
+                            args.query,
+                        )
+
+                        all_rows.append(result)
+
+                        if (
+                            result["phone"]
+                            and not result["website"]
+                        ):
+                            if result["phone"] not in seen_phones:
+                                seen_phones.add(result["phone"])
+                                qualified.append(result)
+
+                                log(
+                                    f"ПОДХОДИТ: "
+                                    f"{len(qualified)}/{target}"
+                                )
+
+                        # Промежуточное сохранение
+                        save_csv("leads_all.csv", all_rows)
+                        save_csv("leads.csv", qualified)
+
+                        time.sleep(0.5)
+
+                else:
+                    unchanged += 1
+
+                if unchanged >= max_unchanged:
+                    log(
+                        "Новые карточки не появляются. "
+                        "Завершаю поиск."
+                    )
                     break
 
-                previous_count = count
+                scroll_results(page)
+                page.wait_for_timeout(1800)
 
-                page.mouse.wheel(0, 1300)
-                page.wait_for_timeout(2000)
+            # Последний сбор карточек после прокрутки
+            if len(qualified) < target:
+                log("Выполняю финальный сбор карточек...")
 
-            cards = get_cards(page, limit)
+                cards = get_cards(page)
 
-            log(f"=== НАЙДЕНО КАРТОЧЕК: {len(cards)} ===")
+                new_cards = [
+                    item
+                    for item in cards
+                    if item["card_url"] not in seen_urls
+                ]
 
-            for i, item in enumerate(cards, 1):
-                log(f"Проверка {i}/{len(cards)}: {item['name']}")
+                for item in new_cards:
 
-                result = detail(
-                    context,
-                    item,
-                    args.city,
-                    args.query,
-                )
+                    if len(qualified) >= target:
+                        break
 
-                all_rows.append(result)
+                    seen_urls.add(item["card_url"])
 
-                time.sleep(0.5)
+                    result = detail(
+                        context,
+                        item,
+                        args.city,
+                        args.query,
+                    )
+
+                    all_rows.append(result)
+
+                    if (
+                        result["phone"]
+                        and not result["website"]
+                        and result["phone"] not in seen_phones
+                    ):
+                        seen_phones.add(result["phone"])
+                        qualified.append(result)
+
+                    save_csv("leads_all.csv", all_rows)
+                    save_csv("leads.csv", qualified)
 
         finally:
             context.close()
             browser.close()
 
-    # Удаляем дубликаты по телефону.
-    unique = {}
-    for row in all_rows:
-        key = row["phone"] or row["card_url"]
-        unique[key] = row
-
-    all_rows = list(unique.values())
-
-    # Все найденные организации, включая неподходящие.
     save_csv("leads_all.csv", all_rows)
-
-    # Только компании с телефоном и без сайта.
-    qualified = [
-        row
-        for row in all_rows
-        if row["phone"] and not row["website"]
-    ]
-
     save_csv("leads.csv", qualified)
 
     log("=== ИТОГ ===")
-    log(f"Найдено карточек: {len(cards)}")
-    log(f"Обработано организаций: {len(all_rows)}")
-    log(f"С телефонами: {sum(bool(x['phone']) for x in all_rows)}")
-    log(f"С сайтами: {sum(bool(x['website']) for x in all_rows)}")
-    log(f"Подходящих лидов: {len(qualified)}")
+    log(f"Обработано карточек: {len(all_rows)}")
+    log(f"Собрано лидов без сайта: {len(qualified)}")
+    log(f"Цель: {target}")
 
     if captcha:
         log("ВНИМАНИЕ: Яндекс показал CAPTCHA")
 
-    endpoint = os.getenv("BOT_INGEST_URL", "").rstrip("/")
+    if len(qualified) < target:
+        log(
+            "Не удалось набрать заданное количество. "
+            "Возможно, в выдаче закончились карточки."
+        )
+
+    endpoint = os.getenv(
+        "BOT_INGEST_URL",
+        ""
+    ).rstrip("/")
+
     secret = os.getenv("INGEST_SECRET", "")
 
     if endpoint and secret and qualified:
         response = requests.post(
             endpoint + "/ingest",
-            headers={"X-Ingest-Secret": secret},
-            json={"leads": qualified},
+            headers={
+                "X-Ingest-Secret": secret
+            },
+            json={
+                "leads": qualified
+            },
             timeout=90,
         )
 
         response.raise_for_status()
+
         log(f"Ответ бота: {response.json()}")
 
     elif not endpoint or not secret:
