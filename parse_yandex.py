@@ -160,99 +160,29 @@ def get_cards(page):
 
 
 def scroll_results(page):
+    """Прокручивает именно область результатов под первой карточкой."""
     try:
-        result = page.evaluate("""
-            () => {
-                const links = [
-                    ...document.querySelectorAll(
-                        'a[href*="/maps/org/"]'
-                    )
-                ];
+        first_link = page.locator('a[href*="/maps/org/"]').first
+        box = first_link.bounding_box(timeout=3000)
 
-                let target = null;
+        if box:
+            x = box["x"] + box["width"] / 2
+            y = box["y"] + min(box["height"] / 2, 80)
+            page.mouse.move(x, y)
+            page.mouse.wheel(0, 1100)
+            return {"type": "card-area", "x": round(x), "y": round(y)}
 
-                if (links.length) {
-                    let node = links[0].parentElement;
-
-                    while (node && node !== document.body) {
-                        const style = getComputedStyle(node);
-
-                        const scrollable =
-                            /(auto|scroll)/.test(
-                                style.overflowY
-                            ) &&
-                            node.scrollHeight >
-                            node.clientHeight + 100;
-
-                        if (scrollable) {
-                            target = node;
-                            break;
-                        }
-
-                        node = node.parentElement;
-                    }
-                }
-
-                if (!target) {
-                    const elements = [
-                        ...document.querySelectorAll('*')
-                    ];
-
-                    const candidates = elements.filter(el => {
-                        const style = getComputedStyle(el);
-
-                        return (
-                            el.scrollHeight >
-                            el.clientHeight + 150 &&
-                            el.clientHeight > 150 &&
-                            /(auto|scroll)/.test(
-                                style.overflowY
-                            )
-                        );
-                    });
-
-                    candidates.sort(
-                        (a, b) =>
-                            b.clientHeight - a.clientHeight
-                    );
-
-                    target = candidates[0] || null;
-                }
-
-                if (target) {
-                    const before = target.scrollTop;
-
-                    target.scrollTop += Math.max(
-                        700,
-                        Math.floor(target.clientHeight * 0.8)
-                    );
-
-                    return {
-                        type: "container",
-                        before,
-                        after: target.scrollTop,
-                        height: target.scrollHeight
-                    };
-                }
-
-                const before = window.scrollY;
-
-                window.scrollBy(0, 1000);
-
-                return {
-                    type: "window",
-                    before,
-                    after: window.scrollY,
-                    height: document.body.scrollHeight
-                };
-            }
-        """)
-
-        return result
+        page.mouse.move(300, 650)
+        page.mouse.wheel(0, 1100)
+        return {"type": "fallback-wheel"}
 
     except Exception as e:
         log(f"Ошибка прокрутки: {e}")
-        page.mouse.wheel(0, 1200)
+        try:
+            page.mouse.move(300, 650)
+            page.mouse.wheel(0, 1100)
+        except Exception:
+            pass
         return None
 
 
@@ -445,8 +375,8 @@ def main():
     captcha = False
     unchanged = 0
 
-    max_scrolls = 100
-    max_unchanged = 8
+    max_scrolls = 120
+    max_unchanged = 12
 
     log("=== НАЧАЛО ПАРСИНГА ===")
     log(f"Город: {args.city}")
@@ -573,7 +503,7 @@ def main():
                     break
 
                 scroll_results(page)
-                page.wait_for_timeout(1800)
+                page.wait_for_timeout(2200)
 
             # Последний сбор карточек после прокрутки
             if len(qualified) < target:
