@@ -23,6 +23,9 @@ SOCIAL = (
     "youtube.com",
     "ok.ru",
     "facebook.com",
+    "max.ru",
+    "vk.me",
+    "viber.com",
 )
 
 ORG_URL = re.compile(r"^/maps/org/[^/]+/\d+/?$")
@@ -160,27 +163,93 @@ def get_cards(page):
 
 
 def scroll_results(page):
-    """Прокручивает именно область результатов под первой карточкой."""
+    """Прокручивает найденный контейнер со списком организаций."""
     try:
-        first_link = page.locator('a[href*="/maps/org/"]').first
-        box = first_link.bounding_box(timeout=3000)
+        info = page.evaluate("""() => {
+            const selector = 'a[href*="/maps/org/"]';
+            const links = [...document.querySelectorAll(selector)];
+            const parents = new Set();
 
-        if box:
-            x = box["x"] + box["width"] / 2
-            y = box["y"] + min(box["height"] / 2, 80)
-            page.mouse.move(x, y)
-            page.mouse.wheel(0, 1100)
-            return {"type": "card-area", "x": round(x), "y": round(y)}
+            // Ищем прокручиваемые контейнеры среди родителей карточек.
+            for (const link of links) {
+                let node = link.parentElement;
+                let depth = 0;
 
-        page.mouse.move(300, 650)
-        page.mouse.wheel(0, 1100)
-        return {"type": "fallback-wheel"}
+                while (node && node !== document.body && depth < 12) {
+                    const maxScroll = node.scrollHeight - node.clientHeight;
+                    if (node.clientHeight > 120 && maxScroll > 80) {
+                        parents.add(node);
+                    }
+                    node = node.parentElement;
+                    depth += 1;
+                }
+            }
+
+            const candidates = [...parents].map(node => ({
+                node,
+                count: node.querySelectorAll(selector).length,
+                maxScroll: node.scrollHeight - node.clientHeight,
+                clientHeight: node.clientHeight
+            })).filter(x => x.count > 0 && x.maxScroll > 80);
+
+            // Приоритет у контейнера, в котором находится больше карточек.
+            candidates.sort((a, b) =>
+                (b.count - a.count) || (b.maxScroll - a.maxScroll)
+            );
+
+            if (candidates.length) {
+                const target = candidates[0];
+                const node = target.node;
+                const oldTop = node.scrollTop;
+                const step = Math.max(500, Math.round(node.clientHeight * 0.8));
+                node.scrollTop = Math.min(
+                    node.scrollHeight,
+                    oldTop + step
+                );
+                node.dispatchEvent(new Event('scroll', { bubbles: true }));
+
+                const rect = node.getBoundingClientRect();
+                return {
+                    type: 'results-container',
+                    cards: target.count,
+                    oldTop,
+                    newTop: node.scrollTop,
+                    maxScroll: target.maxScroll,
+                    x: Math.max(5, Math.min(window.innerWidth - 5, rect.left + rect.width / 2)),
+                    y: Math.max(5, Math.min(window.innerHeight - 5, rect.top + rect.height / 2))
+                };
+            }
+
+            // Резервный вариант: прокручиваем около последней видимой карточки.
+            if (links.length) {
+                const rect = links[links.length - 1].getBoundingClientRect();
+                return {
+                    type: 'last-card-fallback',
+                    cards: links.length,
+                    x: Math.max(5, Math.min(window.innerWidth - 5, rect.left + rect.width / 2)),
+                    y: Math.max(5, Math.min(window.innerHeight - 5, rect.top + rect.height / 2))
+                };
+            }
+
+            window.scrollBy(0, Math.max(600, window.innerHeight * 0.8));
+            return { type: 'page-fallback' };
+        }""")
+
+        if info and info.get("x") is not None and info.get("y") is not None:
+            page.mouse.move(info["x"], info["y"])
+            page.mouse.wheel(0, 900)
+        elif not info or info.get("type") == "page-fallback":
+            page.mouse.move(1100, 800)
+            page.mouse.wheel(0, 900)
+
+        log(f"Прокрутка списка: {info}")
+        return info
 
     except Exception as e:
-        log(f"Ошибка прокрутки: {e}")
+        log(f"Ошибка прокрутки списка: {e}")
         try:
-            page.mouse.move(300, 650)
-            page.mouse.wheel(0, 1100)
+            page.mouse.move(1100, 800)
+            page.mouse.wheel(0, 900)
         except Exception:
             pass
         return None
@@ -391,11 +460,14 @@ def main():
 
         context = browser.new_context(
             user_agent=(
-                "Mozilla/5.0 (Linux; Android 13; Mobile) "
-                "AppleWebKit/537.36 Chrome/120.0.0.0 "
-                "Mobile Safari/537.36"
+                "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
             ),
-            viewport={"width": 390, "height": 844},
+            viewport={"width": 1440, "height": 1000},
+            device_scale_factor=1,
+            is_mobile=False,
+            has_touch=False,
             locale="ru-RU",
         )
 
@@ -415,7 +487,15 @@ def main():
                 timeout=45000,
             )
 
-            page.wait_for_timeout(4500)
+            try:
+                page.wait_for_selector(
+                    'a[href*="/maps/org/"]',
+                    timeout=20000,
+                )
+            except Exception:
+                log("Карточки организаций не появились за 20 секунд")
+
+            page.wait_for_timeout(2500)
 
             log(f"URL: {page.url}")
             log(f"Заголовок: {page.title()}")
@@ -503,7 +583,7 @@ def main():
                     break
 
                 scroll_results(page)
-                page.wait_for_timeout(2200)
+                page.wait_for_timeout(3000)
 
             # Последний сбор карточек после прокрутки
             if len(qualified) < target:
